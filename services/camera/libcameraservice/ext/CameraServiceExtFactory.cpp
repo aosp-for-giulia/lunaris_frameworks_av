@@ -1,103 +1,77 @@
 #include "CameraServiceExtFactory.h"
+
 #include <dlfcn.h>
 #include <log/log.h>
+#include <utils/Errors.h>
 
 namespace android {
+namespace {
 
-void* CameraServiceExtFactory::sFunctionTable = nullptr;
-void* CameraServiceExtFactory::sExtObject = nullptr;
-int (*CameraServiceExtFactory::sOnTransactFunc)(void*, uint32_t, const Parcel&, Parcel*, uint32_t) = nullptr;
+using GetFactory = void* (*)();
+using GetCameraServiceExt = void* (*)(void*);
+using OnTransact = int (*)(void*, uint32_t, const Parcel&, Parcel*, uint32_t);
 
-void CameraServiceExtFactory::ensureLoaded() {
-    if (sFunctionTable != nullptr) return;
+struct CameraServiceExtension {
+    void* factory;
+    GetCameraServiceExt getCameraServiceExt;
+    OnTransact onTransact;
+};
 
-    const char* libPath = "system_ext/lib64/libcsextimpl.so";
-    void* handle = dlopen(libPath, RTLD_NOW);
+CameraServiceExtension loadCameraServiceExtension() {
+    void* handle = dlopen("system_ext/lib64/libcsextimpl.so", RTLD_NOW);
     if (handle == nullptr) {
         ALOGE("CameraServiceExtFactory: dlopen failed: %s", dlerror());
-        return;
+        return {};
     }
-    ALOGI("CameraServiceExtFactory: dlopen succeeded, handle=%p", handle);
 
-    typedef void* (*GetFactoryFunc)();
-    GetFactoryFunc getExtFactoryImpl = (GetFactoryFunc)dlsym(handle, "getExtFactoryImpl");
-    if (getExtFactoryImpl == nullptr) {
-        ALOGE("CameraServiceExtFactory: dlsym getExtFactoryImpl failed: %s", dlerror());
+    auto getFactory = reinterpret_cast<GetFactory>(dlsym(handle, "getExtFactoryImpl"));
+    auto getCameraServiceExt = reinterpret_cast<GetCameraServiceExt>(
+            dlsym(handle, "_ZN7android10ExtFactory19getCameraServiceExtEv"));
+    auto onTransact = reinterpret_cast<OnTransact>(dlsym(
+            handle, "_ZN7android20CameraServiceExtImpl10onTransactEjRKNS_6ParcelEPS1_j"));
+    if (getFactory == nullptr || getCameraServiceExt == nullptr || onTransact == nullptr) {
+        ALOGE("CameraServiceExtFactory: required entry point missing from libcsextimpl.so");
         dlclose(handle);
-        return;
+        return {};
     }
-    ALOGI("CameraServiceExtFactory: getExtFactoryImpl at %p", getExtFactoryImpl);
 
-    // Triple indirection as determined from logs: getExtFactoryImpl returns ptr to ptr to ptr to function
-    void* ptrToPtr = getExtFactoryImpl();
-    if (ptrToPtr == nullptr) {
+    void* factory = getFactory();
+    if (factory == nullptr) {
         ALOGE("CameraServiceExtFactory: getExtFactoryImpl returned null");
         dlclose(handle);
-        return;
+        return {};
     }
 
-    void* ptrToFunc = *(void**)ptrToPtr;
-    if (ptrToFunc == nullptr) {
-        ALOGE("CameraServiceExtFactory: first deref gave null");
-        dlclose(handle);
-        return;
-    }
-
-    void* actualFunc = *(void**)ptrToFunc;
-    if (actualFunc == nullptr) {
-        ALOGE("CameraServiceExtFactory: second deref gave null");
-        dlclose(handle);
-        return;
-    }
-    ALOGI("CameraServiceExtFactory: actual factory function at %p", actualFunc);
-
-    sFunctionTable = operator new(8);
-    *(void**)sFunctionTable = actualFunc;
-    ALOGI("CameraServiceExtFactory: function table at %p", sFunctionTable);
-
-    // Resolve onTransact (for direct call via vtable)
-    sOnTransactFunc = (int (*)(void*, uint32_t, const Parcel&, Parcel*, uint32_t))
-        dlsym(handle, "_ZN7android20CameraServiceExtImpl10onTransactEjRKNS_6ParcelEPS1_j");
-    if (sOnTransactFunc == nullptr) {
-        ALOGE("CameraServiceExtFactory: dlsym onTransact failed: %s", dlerror());
-    } else {
-        ALOGI("CameraServiceExtFactory: onTransact found at %p", sOnTransactFunc);
-    }
+    // Keep the library loaded for the lifetime of the factory and extension objects.
+    return {factory, getCameraServiceExt, onTransact};
 }
+
+const CameraServiceExtension& getCameraServiceExtension() {
+    static const CameraServiceExtension extension = loadCameraServiceExtension();
+    return extension;
+}
+
+} // namespace
 
 void* CameraServiceExtFactory::getInstance() {
-    ensureLoaded();
-    return sFunctionTable;   // may be null
+    // The vendor library calls virtual methods on this object from its Binder handler.
+    return getCameraServiceExtension().factory;
 }
 
-int CameraServiceExtFactory::onTransact(uint32_t code, const Parcel& data, Parcel* reply, uint32_t flags) {
-    ensureLoaded();
-    if (sExtObject == nullptr) {
-        if (sFunctionTable == nullptr) {
-            ALOGE("CameraServiceExtFactory::onTransact: extension not loaded");
-            return -1;
-        }
-        void* actualFunc = *(void**)sFunctionTable;
-        if (actualFunc == nullptr) return -1;
-        typedef void* (*GetObjectFunc)();
-        sExtObject = ((GetObjectFunc)actualFunc)();
-        if (sExtObject == nullptr) {
-            ALOGE("CameraServiceExtFactory: factory returned null");
-            return -1;
-        }
-        ALOGI("CameraServiceExtFactory: real extension object at %p", sExtObject);
+int CameraServiceExtFactory::onTransact(uint32_t code, const Parcel& data, Parcel* reply,
+        uint32_t flags) {
+    const auto& extension = getCameraServiceExtension();
+    if (extension.factory == nullptr) {
+        return UNKNOWN_TRANSACTION;
     }
 
-    if (sOnTransactFunc == nullptr) {
-        ALOGE("CameraServiceExtFactory::onTransact: no function pointer");
-        return -1;
+    static void* const service = extension.getCameraServiceExt(extension.factory);
+    if (service == nullptr) {
+        return UNKNOWN_TRANSACTION;
     }
-    return sOnTransactFunc(sExtObject, code, data, reply, flags);
+    return extension.onTransact(service, code, data, reply, flags);
 }
 
-CameraServiceExtFactory::~CameraServiceExtFactory() {
-    // No cleanup needed – the extension library manages its own singleton.
-    ALOGV("CameraServiceExtFactory destructor (stub)");
-}
+CameraServiceExtFactory::~CameraServiceExtFactory() = default;
 
 } // namespace android

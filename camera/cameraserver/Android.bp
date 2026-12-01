@@ -68,6 +68,9 @@ cc_binary {
 
     compile_multilib: "first",
 
+    // The OnePlus extension calls this back from a dynamically loaded library.
+    ldflags: ["-Wl,--export-dynamic-symbol=_ZN7android23CameraServiceExtFactory11getInstanceEv"],
+
     cflags: [
         "-Wall",
         "-Wextra",
